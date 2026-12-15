@@ -1,0 +1,8 @@
+*.bak
+.DS_Store
+*.log
+*.err
+*.py
+brand-style/
+_tmp*/
+tmp/
