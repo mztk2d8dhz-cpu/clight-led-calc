@@ -7560,88 +7560,140 @@
       // ---------------- TOOL 4: CNC CUT-LIST OPTIMIZER (FFD) ----------------
       const CNC_COLORS = ['#231f20', '#8c6d4f', '#3d5a6c', '#5e4b56', '#4a6741', '#7d5a50', '#394867', '#9a7b4f'];
 
+      const CNC_MAX_PIECES = 1000;
+      const CNC_MAX_BARS = 500;
+
       function computeCncOptimization(cnc) {
-        const stockLen = Number(cnc.stockLen) === 2 ? 2 : 3;
-        const kerf = Math.max(0, Number(cnc.kerfMm) || 0) / 1000;
+        const safeCnc = cnc || {};
+        const rawBar = parseFloat(safeCnc.stockLen);
+        const stockLen = (Number.isFinite(rawBar) && rawBar >= 1 && rawBar <= 12) ? rawBar : 3;
+        const rawKerf = parseFloat(safeCnc.kerfMm);
+        const kerf = (Number.isFinite(rawKerf) && rawKerf >= 0 && rawKerf <= 50) ? (rawKerf / 1000) : 0.003;
+
         const pieces = [];
         let totalRuns = 0;
         let autoStraight = 0;
         let totalClips = 0;
         let totalNetMeters = 0;
+        let truncated = false;
 
-        (cnc.cuts || []).forEach((row, rIdx) => {
-          const len = Number(row.length) || 0;
-          const qty = Math.max(0, parseInt(row.qty, 10) || 0);
-          if (len <= 0 || qty <= 0) return;
+        try {
+          const rows = Array.isArray(safeCnc.cuts) ? safeCnc.cuts : [];
+          for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+            const row = rows[rIdx];
+            if (!row) continue;
+            const len = parseFloat(row.length);
+            const qtyRaw = parseInt(row.qty, 10);
+            if (!Number.isFinite(len) || len <= 0.05 || len >= 500) continue;
+            if (!Number.isFinite(qtyRaw) || qtyRaw < 1) continue;
+            const qty = Math.min(200, Math.max(1, qtyRaw));
+            const color = CNC_COLORS[rIdx % CNC_COLORS.length];
+            const baseLabel = (row.label && String(row.label).trim()) ? String(row.label).trim() : `מקטע ${rIdx + 1}`;
 
-          for (let q = 0; q < qty; q++) {
-            totalRuns++;
-            totalNetMeters += len;
-            totalClips += Math.max(2, Math.ceil(len / 0.5));
-            let rem = len;
-            let partNo = 1;
-            while (rem > stockLen + 1e-6) {
-              pieces.push({
-                label: `${row.label || 'מקטע'} (${partNo})`,
-                len: stockLen,
-                color: CNC_COLORS[rIdx % CNC_COLORS.length]
-              });
-              rem = Math.round((rem - stockLen) * 1000) / 1000;
-              autoStraight++;
-              partNo++;
+            // Deterministic mathematical split (zero while-loops!)
+            const fullBars = Math.floor(len / stockLen);
+            const rem = Math.round((len - fullBars * stockLen) * 1000) / 1000;
+            const hasRem = rem > 0.01;
+            const jointsPerRun = fullBars > 0 ? (hasRem ? fullBars : Math.max(0, fullBars - 1)) : 0;
+
+            for (let q = 0; q < qty; q++) {
+              if (pieces.length >= CNC_MAX_PIECES) { truncated = true; break; }
+              totalRuns++;
+              totalNetMeters += len;
+              totalClips += Math.max(2, Math.ceil(len / 0.5));
+              autoStraight += jointsPerRun;
+
+              for (let b = 0; b < fullBars; b++) {
+                if (pieces.length >= CNC_MAX_PIECES) { truncated = true; break; }
+                pieces.push({
+                  label: (fullBars > 1 || hasRem) ? `${baseLabel} (${b + 1})` : baseLabel,
+                  len: stockLen,
+                  color
+                });
+              }
+              if (hasRem && pieces.length < CNC_MAX_PIECES) {
+                pieces.push({
+                  label: fullBars > 0 ? `${baseLabel} (${fullBars + 1})` : baseLabel,
+                  len: rem,
+                  color
+                });
+              }
             }
-            if (rem > 0.005) {
-              pieces.push({
-                label: partNo > 1 ? `${row.label || 'מקטע'} (${partNo})` : (row.label || `מקטע ${rIdx + 1}`),
-                len: rem,
-                color: CNC_COLORS[rIdx % CNC_COLORS.length]
-              });
+            if (truncated) break;
+          }
+
+          // First-Fit Decreasing with hard MAX_BARS guard
+          pieces.sort((a, b) => b.len - a.len);
+          const bins = [];
+          for (let i = 0; i < pieces.length; i++) {
+            const p = pieces[i];
+            let placed = false;
+            for (let j = 0; j < bins.length; j++) {
+              const bin = bins[j];
+              const extraKerf = bin.cuts.length > 0 ? kerf : 0;
+              if (bin.used + extraKerf + p.len <= stockLen + 1e-6) {
+                bin.cuts.push(p);
+                bin.used = Math.round((bin.used + extraKerf + p.len) * 1000) / 1000;
+                placed = true;
+                break;
+              }
+            }
+            if (!placed) {
+              if (bins.length >= CNC_MAX_BARS) { truncated = true; break; }
+              bins.push({ used: Math.round(p.len * 1000) / 1000, cuts: [p] });
             }
           }
-        });
 
-        // First-Fit Decreasing
-        pieces.sort((a, b) => b.len - a.len);
-        const bins = [];
-        pieces.forEach(p => {
-          let placed = false;
-          for (const bin of bins) {
-            const extraKerf = bin.cuts.length > 0 ? kerf : 0;
-            if (bin.used + extraKerf + p.len <= stockLen + 1e-6) {
-              bin.cuts.push(p);
-              bin.used = Math.round((bin.used + extraKerf + p.len) * 1000) / 1000;
-              placed = true;
-              break;
-            }
-          }
-          if (!placed) {
-            bins.push({ used: Math.round(p.len * 1000) / 1000, cuts: [p] });
-          }
-        });
+          const barsNeeded = bins.length;
+          const totalPurchased = barsNeeded * stockLen;
+          const wasteMeters = Math.max(0, totalPurchased - totalNetMeters);
+          const wastePct = totalPurchased > 0 ? (wasteMeters / totalPurchased) * 100 : 0;
+          const manualS = Math.max(0, parseInt(safeCnc.manualStraight, 10) || 0);
+          const manualL = Math.max(0, parseInt(safeCnc.manualL, 10) || 0);
+          const manualT = Math.max(0, parseInt(safeCnc.manualT, 10) || 0);
 
-        const barsNeeded = bins.length;
-        const totalPurchased = barsNeeded * stockLen;
-        const wasteMeters = Math.max(0, totalPurchased - totalNetMeters);
-        const wastePct = totalPurchased > 0 ? (wasteMeters / totalPurchased) * 100 : 0;
-
-        return {
-          stockLen,
-          bins,
-          barsNeeded,
-          totalRuns,
-          totalNetMeters,
-          totalPurchased,
-          wasteMeters,
-          wastePct,
-          endCapsSolid: totalRuns,
-          endCapsHole: totalRuns,
-          clips: totalClips,
-          straightConn: autoStraight + (parseInt(cnc.manualStraight, 10) || 0),
-          autoStraight,
-          lConn: parseInt(cnc.manualL, 10) || 0,
-          tConn: parseInt(cnc.manualT, 10) || 0,
-          diffuserMeters: totalPurchased
-        };
+          return {
+            stockLen,
+            bins,
+            barsNeeded,
+            totalRuns,
+            totalNetMeters,
+            totalPurchased,
+            wasteMeters,
+            wastePct,
+            truncated,
+            endCapsSolid: totalRuns,
+            endCapsHole: totalRuns,
+            clips: totalClips,
+            straightConn: autoStraight + manualS,
+            autoStraight,
+            lConn: manualL,
+            tConn: manualT,
+            diffuserMeters: totalPurchased
+          };
+        } catch (err) {
+          console.error('CNC optimization error:', err);
+          return {
+            stockLen,
+            bins: [],
+            barsNeeded: 0,
+            totalRuns: 0,
+            totalNetMeters: 0,
+            totalPurchased: 0,
+            wasteMeters: 0,
+            wastePct: 0,
+            truncated: false,
+            error: 'שגיאה בחישוב חיתוך הפרופילים — בדוק שכל האורכים והכמויות תקינים.',
+            endCapsSolid: 0,
+            endCapsHole: 0,
+            clips: 0,
+            straightConn: 0,
+            autoStraight: 0,
+            lConn: 0,
+            tConn: 0,
+            diffuserMeters: 0
+          };
+        }
       }
 
       function renderToolCnc() {
@@ -8622,13 +8674,23 @@
           mount.querySelectorAll('[data-cnc-len]').forEach(el => {
             el.addEventListener('change', () => {
               const r = S.cnc.cuts.find(x => x.id === el.dataset.cncLen);
-              if (r) { r.length = Math.max(0.1, Number(el.value) || 0.5); saveStudioState(); renderStudioTool(); }
+              if (r) {
+                const v = parseFloat(el.value);
+                r.length = (Number.isFinite(v) && v > 0.05) ? Math.min(499.9, Math.round(v * 100) / 100) : 0.5;
+                saveStudioState();
+                renderStudioTool();
+              }
             });
           });
           mount.querySelectorAll('[data-cnc-qty]').forEach(el => {
             el.addEventListener('change', () => {
               const r = S.cnc.cuts.find(x => x.id === el.dataset.cncQty);
-              if (r) { r.qty = Math.max(1, parseInt(el.value, 10) || 1); saveStudioState(); renderStudioTool(); }
+              if (r) {
+                const q = parseInt(el.value, 10);
+                r.qty = (Number.isFinite(q) && q >= 1) ? Math.min(200, q) : 1;
+                saveStudioState();
+                renderStudioTool();
+              }
             });
           });
           mount.querySelectorAll('[data-cnc-del]').forEach(btn => {
@@ -8641,6 +8703,10 @@
           const addRow = document.getElementById('cncAddRowBtn');
           if (addRow) {
             addRow.addEventListener('click', () => {
+              if (S.cnc.cuts.length >= 200) {
+                B.showToast('הגעת למגבלת 200 שורות חיתוך');
+                return;
+              }
               S.cnc.cuts.push({ id: B.uid('c'), label: `מקטע ${S.cnc.cuts.length + 1}`, length: 1.8, qty: 1 });
               saveStudioState();
               renderStudioTool();
@@ -8649,22 +8715,49 @@
           const impBtn = document.getElementById('cncImportBtn');
           if (impBtn) {
             impBtn.addEventListener('click', () => {
-              const found = [];
-              (B.getState().lumens.spaces || []).forEach(sp => {
-                (sp.items || []).forEach(it => {
-                  if (it.unit_type === 'meter' && Number(it.qty) > 0) {
-                    found.push({ id: B.uid('c'), label: `${sp.name} — ${it.name.slice(0, 22)}`, length: Number(it.qty), qty: 1 });
-                  }
+              try {
+                const st = (typeof B.getState === 'function' && B.getState()) || {};
+                const spaces = (st.lumens && Array.isArray(st.lumens.spaces))
+                  ? st.lumens.spaces
+                  : (Array.isArray(st.rooms) ? st.rooms : []);
+                const found = [];
+                const seenKeys = new Set();
+
+                spaces.forEach((sp, sIdx) => {
+                  const spName = (sp && sp.name) ? String(sp.name).trim() : `חלל ${sIdx + 1}`;
+                  const items = (sp && Array.isArray(sp.items)) ? sp.items : [];
+                  items.forEach(it => {
+                    if (!it || found.length >= 200) return;
+                    const isMeterItem = it.unit_type === 'meter' || it.category === 'פרופילים' || it.category === 'פסי לד';
+                    if (!isMeterItem) return;
+                    const rawLen = parseFloat(it.qty);
+                    if (!Number.isFinite(rawLen) || rawLen <= 0.05 || rawLen >= 500) return;
+                    const cleanLen = Math.round(rawLen * 100) / 100;
+                    const itemName = String(it.name || it.sku || 'פרופיל').trim().slice(0, 26);
+                    const dedupKey = `${sp.id || sIdx}::${it.lineId || itemName}::${cleanLen}`;
+                    if (seenKeys.has(dedupKey)) return;
+                    seenKeys.add(dedupKey);
+                    found.push({
+                      id: B.uid('c'),
+                      label: `${spName} — ${itemName}`,
+                      length: cleanLen,
+                      qty: 1
+                    });
+                  });
                 });
-              });
-              if (found.length === 0) {
-                B.showToast('לא נמצאו פרופילים או פסי לד (במטרים) בחללים');
-                return;
+
+                if (found.length === 0) {
+                  B.showToast('לא נמצאו פרופילים או פסי לד (במטרים תקינים 0.05–500 מ׳) בחללים');
+                  return;
+                }
+                S.cnc.cuts = found;
+                saveStudioState();
+                renderStudioTool();
+                B.showToast(`יובאו ${found.length} מקטעים מהחללים ✓`);
+              } catch (err) {
+                console.error('CNC import error:', err);
+                B.showToast('אירעה שגיאה בייבוא המקטעים מהחללים — בדוק את נתוני החללים');
               }
-              S.cnc.cuts = found;
-              saveStudioState();
-              renderStudioTool();
-              B.showToast(`יובאו ${found.length} מקטעים מהחללים ✓`);
             });
           }
           const addBom = document.getElementById('cncAddBomBtn');
