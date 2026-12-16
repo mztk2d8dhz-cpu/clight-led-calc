@@ -1,8 +1,9 @@
+_backup_prev/
 *.bak
-.DS_Store
 *.log
 *.err
 *.py
+.DS_Store
 brand-style/
 _tmp*/
 tmp/
